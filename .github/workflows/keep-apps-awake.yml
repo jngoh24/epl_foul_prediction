@@ -1,0 +1,99 @@
+# Streamlit puts an app to sleep after 12 hours without a visitor.
+# This job visits both apps every 6 hours, and wakes any that are asleep.
+# To stop it: delete this file, or disable it in the repository's Actions tab.
+name: Keep Streamlit apps awake
+
+on:
+  schedule:
+    - cron: "17 */6 * * *" # every 6 hours, in UTC
+  workflow_dispatch: # the "Run workflow" button in the Actions tab
+  pull_request: # tests a proposed change to this file
+    paths: [".github/workflows/keep-apps-awake.yml"]
+
+permissions: {}
+
+jobs:
+  wake:
+    name: Visit both apps
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install the browser
+        run: |
+          pip install playwright==1.66.1
+          playwright install --with-deps chromium
+
+      - name: Visit the apps
+        shell: python
+        run: |
+          import sys
+          import time
+
+          from playwright.sync_api import Error, sync_playwright
+
+          APPS = {
+              "Foul prediction": "https://foulprediction-cjzv4kdpsc5mwmq2dtnfzf.streamlit.app/",
+              "HSR World Cup 2022": "https://hsr-worldcup-2022-gfveg8myjojscddwtja6kc.streamlit.app/",
+          }
+          WAKE_BUTTON = "Yes, get this app back up!"
+          ATTEMPTS = 2
+          LOAD_SECONDS = 240
+
+
+          def app_is_showing(page):
+              # Streamlit may serve the app inside a frame, so look in all of them.
+              for frame in page.frames:
+                  main = frame.locator('[data-testid="stMain"]')
+                  if main.count() and main.first.inner_text(timeout=5_000).strip():
+                      return True
+              return False
+
+
+          def visit(browser, url):
+              """Open the app, wake it if needed, and return whether it was asleep."""
+              page = browser.new_page()
+              was_asleep = False
+              try:
+                  page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+                  deadline = time.monotonic() + LOAD_SECONDS
+                  while time.monotonic() < deadline:
+                      try:
+                          button = page.get_by_role("button", name=WAKE_BUTTON)
+                          if button.count():
+                              was_asleep = True
+                              button.first.click(timeout=5_000)
+                          elif app_is_showing(page):
+                              page.wait_for_timeout(10_000)
+                              return was_asleep
+                      except Error:
+                          pass  # the page changed while loading; look again
+                      page.wait_for_timeout(5_000)
+                  text = " ".join(page.locator("body").inner_text(timeout=5_000).split())
+                  raise RuntimeError(f"the app did not load. The page says: {text[:300]!r}")
+              finally:
+                  page.close()
+
+
+          failed = False
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              for name, url in APPS.items():
+                  for attempt in range(1, ATTEMPTS + 1):
+                      try:
+                          was_asleep = visit(browser, url)
+                      except (Error, RuntimeError) as error:
+                          message = " ".join(str(error).split())
+                          print(f"{name}, attempt {attempt}: {message}", flush=True)
+                      else:
+                          state = "was asleep and is now awake" if was_asleep else "was already awake"
+                          print(f"::notice title={name}::{name} {state}.", flush=True)
+                          break
+                  else:
+                      failed = True
+                      print(f"::error title={name}::{name} could not be opened: {message}", flush=True)
+              browser.close()
+          sys.exit(failed)
